@@ -3,6 +3,7 @@ import type { ArtworkBody } from "../contract/artwork";
 import { ObservationBrowser, playwrightKey } from "./harness-session";
 import type { Control } from "./spec";
 import type { CheckResult, Observation } from "./types";
+import { diffShots, type Shot } from "./pixels";
 
 export interface ObservationResult {
   environment: string;
@@ -16,12 +17,18 @@ export interface ObserverPort {
   close(): Promise<void>;
 }
 
-/** host-smoke/3：宣言されたキーを実行する。キーの宣言が無い作品には従来の入力を使う。 */
-export const OBSERVER_SUITE = "host-smoke/3";
+/** 入力あり・なしを同じseedと時刻で比較し、時間だけの変化を操作応答としない。 */
+export const OBSERVER_SUITE = "host-smoke/4";
 /** 描画領域のクリックの上限。 */
 export const PAINTED_CLICKS = 16;
 
 type IssueToken = (body: ArtworkBody) => string;
+
+export function compareInputRuns(input: readonly Shot[], baseline: readonly Shot[], repeated: readonly Shot[]) {
+  const complete = input.length === baseline.length && baseline.length === repeated.length && input.length > 2;
+  const deterministic = complete && baseline.every((shot, i) => diffShots(shot, repeated[i]).pixels === 0);
+  return { deterministic, responds: deterministic && input.slice(2).some((shot, i) => diffShots(shot, baseline[i + 2]).pixels > 0) };
+}
 
 /** Playwright（Chromium）で検証ホストのハーネスを開いて観測する。 */
 export class PlaywrightObserver implements ObserverPort {
@@ -60,14 +67,18 @@ export class PlaywrightObserver implements ObserverPort {
       }
       checks.push({ id: "boot", level: "loaded", pass: true });
       const frame = page.locator("#frame");
-      const grab = async () => PNG.sync.read(await frame.screenshot({ scale: "css" }));
+      const takeShot = async () => PNG.sync.read(await frame.screenshot({ scale: "css" }));
+      const shots: Array<{ t: number; shot: Shot }> = [];
+      let elapsed = 0;
+      const advance = async (ms: number) => { await page.evaluate((n) => (window as any).harness.advance(n), ms); elapsed += ms; };
+      const grab = async () => { const shot = await takeShot(); shots.push({ t: elapsed, shot }); return shot; };
       // 段階ごとに画面を撮り、隣どうしを比べる。実行時エラーは最初に出た段階を残す。
       let firstErrorPhase: string | null = null;
       const noteErrors = async (phase: string) => {
         if (!firstErrorPhase && (await errors()).length) firstErrorPhase = phase;
       };
       const s0 = await grab();
-      await page.evaluate(() => (window as any).harness.advance(1000));
+      await advance(1000);
       const s1 = await grab();
       await noteErrors("時間の経過（起動から 1000ms）");
       const declared = controls.filter((c) => c.kind === "key").map((c) => c.input);
@@ -81,7 +92,7 @@ export class PlaywrightObserver implements ObserverPort {
       for (const input of keys) {
         const k = playwrightKey(input);
         await page.keyboard.down(k);
-        await page.evaluate((ms: number) => (window as any).harness.advance(ms), KEY_HOLD_MS);
+        await advance(KEY_HOLD_MS);
         keyShots.push(await grab()); // 押している間
         await page.keyboard.up(k);
         if (declared.length) keyShots.push(await grab());
@@ -91,30 +102,45 @@ export class PlaywrightObserver implements ObserverPort {
       await noteErrors(`キー入力（起動から ${keysAt}ms）`);
       // 画面全体に散らした固定点のクリック（座標は観測の文に書かない）
       for (let gy = 0; gy < 4; gy++) for (let gx = 0; gx < 6; gx++) await frame.click({ position: { x: 40 + gx * 80, y: 45 + gy * 90 } });
-      await page.evaluate(() => (window as any).harness.advance(500));
+      await advance(500);
       const s2 = await grab();
       await noteErrors(`画面全体のクリック（起動から ${gridAt}ms）`);
       // 作品が描いた領域（背景色と違う画素のまとまり）の代表点をクリックする
       const targets = paintedTargets(s2, PAINTED_CLICKS);
       for (const p of targets) await frame.click({ position: p });
-      await page.evaluate(() => (window as any).harness.advance(500));
+      await advance(500);
       const s3 = await grab();
       await noteErrors(`描画領域のクリック（起動から ${endAt}ms）`);
       const errs = await errors();
       const keyDiff = keyShots.slice(1).reduce((a, x, i) => a + diff(keyShots[i], x), 0);
       const d = [diff(s0, s1), keyDiff, diff(sk, s2), diff(s2, s3)];
-      const changed = d.some((x) => x > 0);
+      const baseline = async (): Promise<Shot[]> => {
+        const started = await page.evaluate((a: any) => (window as any).harness.startToken(a), { token: this.issue(body), data, seed: 1, clock: "manual", ...(body.runtime === "page" ? { runtime: "page" } : {}) });
+        if (started.type !== "ready") return [];
+        const out: Shot[] = [];
+        let at = 0;
+        for (const capture of shots) {
+          signal.throwIfAborted();
+          if (capture.t > at) await page.evaluate((n) => (window as any).harness.advance(n), capture.t - at);
+          at = capture.t;
+          out.push(await takeShot());
+        }
+        return out;
+      };
+      const comparison = compareInputRuns(shots.map((capture) => capture.shot), await baseline(), await baseline());
+      const changed = comparison.responds;
       const varied = colors(s2) > 1;
       const clicked = targets.length ? targets.map((p) => `(${p.x},${p.y})`).join(" ") : "なし（背景以外の描画が見つからない）";
       const keyLabel = declared.length ? `宣言されたキー（${keys.join("・")}）` : "キー（← → ↑ Space）";
       const staticMsg =
-        `起動から ${endAt}ms 観測したが描画が変わらない。段階ごとの差分画素（前の段階の画面との比較）：` +
+        `起動から ${endAt}ms 観測した。段階ごとの差分画素（前の段階の画面との比較）：` +
         `時間の経過 1000ms（入力なし）で ${d[0]}、${keyLabel}を 1 つずつ ${KEY_HOLD_MS}ms 押し続けている間と離した直後に ${d[1]}、` +
         `画面全体に散らした ${GRID_CLICKS} 点のクリックのあと 500ms で ${d[2]}、描画のある領域 ${targets.length} 点のクリックのあと 500ms で ${d[3]}。` +
         `描画領域のクリック座標（CSS px、画面 ${s2.width}×${s2.height}）：${clicked}`;
       if (errs.length) observations.push({ kind: "runtime-error", message: `${firstErrorPhase ? `[${firstErrorPhase}の段階で発生] ` : ""}${errs.map((e) => e.message).join(" / ")}`.slice(0, 1000) });
       if (!varied) observations.push({ kind: "blank", message: `キー入力と画面全体のクリックのあと（起動から ${gridAt}ms）の画面が単色 ${hexAt(s2, 0)} のまま` });
-      if (!changed) observations.push({ kind: "static", message: staticMsg });
+      if (!changed) observations.push({ kind: "static", message: `${comparison.deterministic ? "同じseed・時刻の入力なしの走行との差がありません。" : "入力なしの再現性を確認できず、操作への応答は未確認です。"}${staticMsg}` });
+      checks.push({ id: "input-comparison", level: "operated", pass: comparison.deterministic, detail: comparison.deterministic ? undefined : "同じ初期状態と時刻の比較を確認できませんでした" });
       checks.push({ id: "no-runtime-error", level: "operated", pass: errs.length === 0, detail: errs[0]?.message });
       checks.push({ id: "not-blank", level: "operated", pass: varied });
       checks.push({ id: "responds", level: "operated", pass: changed, detail: changed ? undefined : `差分画素 ${d.join("/")}、描画領域のクリック ${targets.length} 点` });

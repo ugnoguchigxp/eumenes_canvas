@@ -152,7 +152,7 @@ export function startApp(opts: AppOptions) {
           if (ext === ".html" && opts.onPage) Object.assign(headers, opts.onPage(req));
           return new Response(readFileSync(join(SRC, file), "utf8"), { headers });
         }
-        if (url.pathname === "/api/config") return json({ previewOrigin, hostOrigin, ...(opts.directRender ? { directRender: true } : {}), ...(opts.pageMode ? { pageMode: true } : {}) }); // directRender は有効なときだけ（既定の返事の形は変えない）
+        if (url.pathname === "/api/config") return json({ previewOrigin, hostOrigin, inputVersion: 2, ...(opts.directRender ? { directRender: true } : {}), ...(opts.pageMode ? { pageMode: true } : {}) }); // directRender は有効なときだけ（既定の返事の形は変えない）
         if (url.pathname === "/api/client-log" && req.method === "POST") {
           // 所有者 cookie は要求しない（cookie が届かない状態の診断にも使う）。Origin の照合は上で済んでいる
           if (!clientLimiter.hit()) throw new HttpError(429, "診断ログの送信が多すぎる");

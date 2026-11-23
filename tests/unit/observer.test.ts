@@ -107,9 +107,9 @@ test("押している間だけ変わる作品も、キーを押し続ける段�
   expect(r.checks.find((c) => c.id === "responds")?.pass).toBe(true);
 }, 60_000);
 
-test("suite は host-smoke/3", () => {
+test("suite は host-smoke/4", () => {
   expect(observer.suite).toBe(OBSERVER_SUITE);
-  expect(OBSERVER_SUITE).toBe("host-smoke/3");
+  expect(OBSERVER_SUITE).toBe("host-smoke/4");
 });
 
 test("制作担当が宣言したキーを通常の候補提示で入力する", async () => {

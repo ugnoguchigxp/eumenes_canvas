@@ -8,11 +8,15 @@ import type { ObserverPort } from "./observer";
 import { blockingCount, failedOutcome, findingsAsObservations, type ReviewerPort, type ReviewMode, type ReviewOutcome } from "./review";
 import { normalizeSpec } from "./spec";
 import { normalizePlan, type EvalPlan } from "./eval-types";
+import { ArtworkCatalog } from "./artwork-catalog";
 import type { Store } from "./store";
-import type { Artwork, Candidate, CheckResult, Observation, Revision, Run, Turn, Verification } from "./types";
+import type { Artwork, Candidate, CheckResult, Observation, Revision, Run, StartRunRequest, Verification } from "./types";
+export type { StartRunRequest, ArtworkBase, Run } from "./types";
 
 export const MAX_FIX_ATTEMPTS = 2; // 初回 1 回＋修正 2 回
 export const MAX_TURN_INFERENCES = 6; // 複数ターンの制作推論の合計
+export const canAcceptConversation = (turns: readonly { role: string }[]) => turns.filter((turn) => turn.role === "user").length < MAX_TURN_INFERENCES;
+export type CandidateAccess = (run: Readonly<Run>) => boolean;
 const MAX_CONCURRENT_RUNS = 5;
 
 /** 期限までの残りがこれより短いときは検証を始めない。 */
@@ -38,6 +42,8 @@ export interface ServiceOptions {
   contract: string;
   datasets?: Dataset[];
   runTimeoutMs?: number;
+  modelCallLimit?: number;
+  candidateAccess?: CandidateAccess;
   now?: () => number;
   /** 候補の検証。省略・mode が off なら従来どおり（必須の検査に通った最初の候補を提示する）。 */
   review?: { reviewer: ReviewerPort; mode: ReviewMode; maxReviews?: number };
@@ -54,7 +60,10 @@ export class ServiceError extends Error {
 const id = (p: string) => p + randomBytes(9).toString("base64url");
 
 export class CanvasService {
+  readonly catalog: ArtworkCatalog;
   private aborts = new Map<string, AbortController>();
+  private guards = new Map<string, () => boolean>();
+  private invalidating = new Map<string, Promise<unknown>>();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private closeTask?: Promise<void>;
   private admitting = 0;
@@ -64,10 +73,13 @@ export class CanvasService {
   readonly runTimeoutMs: number;
   /** 実行中の生成（試験で完了を待つため）。 */
   readonly inflight = new Map<string, Promise<void>>();
+  private candidateAccess?: CandidateAccess;
 
   constructor(private o: ServiceOptions) {
+    this.candidateAccess = o.candidateAccess;
     this.now = o.now ?? (() => Date.now());
     this.runTimeoutMs = o.runTimeoutMs ?? 180_000;
+    this.catalog = new ArtworkCatalog(this, this.now);
     for (const d of o.datasets ?? []) {
       if (!checkData(d.data).ok) throw new Error(`データ ${d.ref} が上限を超える`);
       this.datasets.set(d.ref, d);
@@ -76,6 +88,15 @@ export class CanvasService {
 
   datasetFor(body: ArtworkBody): unknown {
     return body.dataRef ? (this.datasets.get(body.dataRef)?.data ?? null) : null;
+  }
+
+  setCandidateAccess(access: CandidateAccess) { this.candidateAccess = access; }
+
+  canUseCandidate(owner: string, candidateId: string): boolean {
+    const c = this.o.store.candidates[candidateId];
+    const run = c && this.o.store.runs[c.runId];
+    if (!c || !this.sees(c.owner, owner) || !run || run.state !== "presented" || run.presentedCandidateId !== c.id) return false;
+    try { return this.candidateAccess ? this.candidateAccess(structuredClone(run)) : true; } catch { return false; }
   }
 
   /** 記録の所有者が要求者と一致するか。単一利用者モードでは常に真（既存記録の owner は書き換えずに無視する）。 */
@@ -90,11 +111,27 @@ export class CanvasService {
   }
 
   // ---- 受付 ----
-  async startRun(owner: string, session: string, req: { message: string; artworkId?: string | null; conversation?: Turn[] }): Promise<Run> {
+  async startRun(owner: string, session: string, req: StartRunRequest, canAdopt?: () => boolean): Promise<Run> {
     if (this.closeTask) throw new ServiceError(503, "ホストを終了しています");
     if (typeof req.message !== "string" || !req.message.trim() || req.message.length > 4000) throw new ServiceError(400, "依頼は 1〜4000 文字");
-    const conversation = (req.conversation ?? []).slice(-20);
-    if (conversation.filter((t) => t.role === "user").length >= MAX_TURN_INFERENCES) throw new ServiceError(429, "複数ターンの上限");
+    const conversation = req.conversation ?? [];
+    if (!Array.isArray(conversation) || conversation.length > 20 || conversation.some((t) => !t || !["user", "assistant"].includes(t.role) || typeof t.text !== "string" || !t.text.trim() || t.text.length > 4000))
+      throw new ServiceError(400, "会話の形式または上限", { code: "input-capacity" });
+    if (req.requestKey !== undefined && (typeof req.requestKey !== "string" || !/^[A-Za-z0-9:_-]{1,200}$/.test(req.requestKey)))
+      throw new ServiceError(400, "受付キーの形式");
+    if (req.modelCallLimit !== undefined && (!Number.isSafeInteger(req.modelCallLimit) || req.modelCallLimit < 1)) throw new ServiceError(400, "推論予算の形式");
+    const modelCallLimit = Math.min(req.modelCallLimit ?? Infinity, this.o.modelCallLimit ?? Infinity);
+    const authority = req.authority ?? { kind: "direct" as const };
+    if (authority.kind !== "direct" && (authority.kind !== "external" || typeof authority.ref !== "string" || !authority.ref || authority.ref.length > 200)) throw new ServiceError(400, "採用元の形式");
+    const requestDigest = req.requestKey ? await sha256Hex(JSON.stringify({ session, message: req.message, conversation, artworkId: req.artworkId ?? null, expectedBase: req.expectedBase ?? null, modelCallLimit: Number.isFinite(modelCallLimit) ? modelCallLimit : null, authority })) : undefined;
+    const replay = () => {
+      const prior = req.requestKey ? this.findRunByRequest(owner, req.requestKey) : null;
+      if (prior && prior.requestDigest !== requestDigest) throw new ServiceError(409, "同じ受付キーで別の制作", { code: "request-conflict" });
+      return prior;
+    };
+    const prior = replay();
+    if (prior) return prior;
+    if (!canAcceptConversation(conversation)) throw new ServiceError(429, "複数ターンの上限");
     const isNew = !req.artworkId;
     const artworkId = req.artworkId ? this.ownArtwork(owner, req.artworkId).id : id("a_");
     // 取消済みでも、下流が終了するまで枠を返さない。
@@ -105,12 +142,19 @@ export class CanvasService {
     const superseded: string[] = [];
     let base: Revision | undefined;
     let run: Run;
+    let fresh = false;
     try {
       run = await this.o.store.write((commit) => {
         if (this.closeTask) throw new ServiceError(503, "ホストを終了しています");
+        const concurrent = replay();
+        if (concurrent) return concurrent;
         if (!isNew) {
           const art = this.ownArtwork(owner, artworkId);
           base = this.o.store.revisionsOf(artworkId).find((r) => r.revision === art.currentRevision);
+          if (req.expectedBase && (base?.revision !== req.expectedBase.revision || base?.digest !== req.expectedBase.digest))
+            throw new ServiceError(409, "編集元の版が変わっています", { code: "conflict", currentRevision: art.currentRevision, expectedRevision: req.expectedBase.revision });
+        } else if (req.expectedBase) {
+          throw new ServiceError(400, "新規制作には編集元の版を指定できません");
         }
         return commit(["runs", "sessions"], (s) => {
           const generation = this.o.store.nextGeneration(s, owner, session, isNew ? "new" : artworkId);
@@ -139,18 +183,26 @@ export class CanvasService {
             failure: null,
             createdAt: this.now(),
             finishedAt: null,
+            ...(req.requestKey ? { requestKey: req.requestKey, requestDigest } : {}),
+            ...(Number.isFinite(modelCallLimit) ? { modelCallLimit } : {}),
+            modelCalls: 0,
+            modelCallIds: [],
+            authority: structuredClone(authority),
           };
           s.runs[run.id] = run;
+          fresh = true;
           return run;
         });
       });
     } finally {
       this.admitting--;
     }
+    if (!fresh) return structuredClone(run);
     if (this.closeTask) throw new ServiceError(503, "ホストを終了しています");
     for (const runId of superseded) this.aborts.get(runId)?.abort();
     const ac = new AbortController();
     this.aborts.set(run.id, ac);
+    if (canAdopt) this.guards.set(run.id, canAdopt);
     this.timers.set(run.id, setTimeout(() => this.expire(run.id), Math.max(0, run.deadline - this.now())));
     const p = this.execute(run.id, base ? structuredClone(base.body) : null, ac.signal).catch(async (error) => {
       console.error("[canvas] 制作の中断", error);
@@ -161,7 +213,10 @@ export class CanvasService {
       }
     }).finally(async () => {
       await this.expiring.get(run.id);
+      await this.invalidating.get(run.id);
+      this.invalidating.delete(run.id);
       this.aborts.delete(run.id);
+      this.guards.delete(run.id);
       clearTimeout(this.timers.get(run.id));
       this.timers.delete(run.id);
       this.inflight.delete(run.id);
@@ -170,11 +225,24 @@ export class CanvasService {
     return structuredClone(run);
   }
 
+  /** 成功結果とは独立した受付キーによる照会。再起動後の失敗・取消も追跡できる。 */
+  findRunByRequest(owner: string, requestKey: string): Run | null {
+    const run = Object.values(this.o.store.runs).find((r) => r.owner === owner && r.requestKey === requestKey);
+    return run ? structuredClone(run) : null;
+  }
+
   /** 実行が受付時の状態のままで、結果を採用できるか。 */
   private live(runId: string, signal: AbortSignal): boolean {
     if (signal.aborted) return false;
     const r = this.o.store.runs[runId];
     if (!r || r.state !== "running") return false;
+    let allowed = false;
+    try { allowed = this.guards.get(runId)?.() ?? true; } catch { /* 参照の再照合は失敗時に採用しない。 */ }
+    if (!allowed) {
+      this.aborts.get(runId)?.abort();
+      if (!this.invalidating.has(runId)) this.invalidating.set(runId, this.cancelRun(r.owner, runId).catch(() => {}));
+      return false;
+    }
     if (this.now() > r.deadline) {
       this.expire(runId);
       return false;
@@ -250,6 +318,19 @@ export class CanvasService {
   }
 
   // ---- 生成・検査・観測・検証 ----
+  private async recordInference(runId: string, callId: string, signal: AbortSignal) {
+    await this.o.store.write((commit) => {
+      if (!this.live(runId, signal)) throw new ServiceError(409, "実行が失効しました");
+      const run = this.o.store.runs[runId];
+      if (run.modelCallIds?.includes(callId)) return;
+      if ((run.modelCalls ?? 0) >= (run.modelCallLimit ?? Infinity)) throw new ServiceError(429, "推論予算を使い切りました", { code: "model-budget" });
+      return commit(["runs"], (s) => {
+        const next = s.runs[runId];
+        (next.modelCallIds ??= []).push(callId);
+        next.modelCalls = (next.modelCalls ?? 0) + 1;
+      });
+    });
+  }
   // 必須の検査に通った候補を検証し、重い指摘があって試行が残っていれば直させる。
   // 提示はループのあとに 1 回だけ（必須の検査に通った候補のうち、重い指摘が最も少ないもの。同数なら後の候補）。
   private async execute(runId: string, base: ArtworkBody | null, signal: AbortSignal) {
@@ -265,6 +346,8 @@ export class CanvasService {
     let observations: Observation[] = [];
     for (let attempt = 0; attempt <= MAX_FIX_ATTEMPTS; attempt++) {
       if (!this.live(runId, signal)) return;
+      const budget = this.o.store.runs[runId];
+      if ((budget.modelCalls ?? 0) >= (budget.modelCallLimit ?? Infinity)) break;
       const input: GenerationInput = {
         request: run.request.message,
         conversation: run.request.conversation,
@@ -280,6 +363,8 @@ export class CanvasService {
         ...(review?.mode === "replay" && !repairPlan && reviewsUsed < maxReviews ? { requestReplay: true } : {}),
       };
       let out;
+      await this.recordInference(runId, `maker:${attempt}`, signal);
+      if (!this.live(runId, signal)) return;
       try {
         out = await this.o.model.generate(input, signal);
       } catch (e) {
@@ -333,7 +418,7 @@ export class CanvasService {
         } catch (e) {
           if (!this.live(runId, signal)) return;
           if (best) return this.present(runId, best.id, signal);
-          return this.finish(runId, "failed", "観測に失敗: " + (e as Error).message);
+          return this.finish(runId, "failed", "観測に失敗: " + (e as Error).message, "observation-failed");
         }
         if (!this.live(runId, signal)) return;
         dataDigest = data === null ? null : "sha256:" + (await sha256Hex(JSON.stringify(data)));
@@ -345,7 +430,9 @@ export class CanvasService {
       }
       const requiredOk = requiredPassed(checks);
       let outcome: ReviewOutcome | null = null;
-      const firstReview = reviewsUsed < maxReviews && run.deadline - this.now() >= REVIEW_MIN_REMAINING_MS;
+      const remainingCalls = (this.o.store.runs[runId].modelCallLimit ?? Infinity) - (this.o.store.runs[runId].modelCalls ?? 0);
+      const reviewCalls = review?.mode === "probes" ? 0 : review?.mode === "full" ? 2 : 1;
+      const firstReview = reviewsUsed < maxReviews && run.deadline - this.now() >= REVIEW_MIN_REMAINING_MS && remainingCalls >= reviewCalls;
       if (requiredOk && review && (firstReview || repairPlan)) {
         if (!repairPlan) reviewsUsed++;
         const plan = review.mode === "replay" ? repairPlan ?? normalizePlan({ scripts: [out.replay] }, candidate.spec ?? null) : undefined;
@@ -358,6 +445,7 @@ export class CanvasService {
               ...(plan ? { replay: { plan, phase: repairPlan ? "repair" : "initial" } } : {}),
             },
             signal,
+            (id) => this.recordInference(runId, `review:${attempt}:${id}`, signal),
           );
         } catch (e) {
           // 検証の失敗は候補の失敗にしない
@@ -378,9 +466,10 @@ export class CanvasService {
       }
       const verification = this.makeVerification(digest, dataDigest, environment, [...checks, ...(outcome?.checks ?? [])]);
       candidate.verificationId = verification.id;
-      const blocking = candidate.review?.blocking ?? 0; // 検証していない候補は重い指摘 0 件として扱う
+      const reviewed = !!candidate.review && !candidate.review.error;
+      const blocking = review && !reviewed ? Number.POSITIVE_INFINITY : candidate.review?.blocking ?? 0;
       // 重い指摘がなく再生修正でもなければ、この候補が最終候補。検証記録と同時に提示を確定する。
-      const readyToPresent = verification.requiredPassed && !repairPlan && blocking === 0;
+      const readyToPresent = verification.requiredPassed && !repairPlan && (blocking === 0 || (!best && !reviewed));
       const recorded = await this.o.store.write((commit) => {
         if (!this.live(runId, signal)) return false;
         return commit(["runs", "verifications", "candidates"], (s) => {
@@ -415,7 +504,10 @@ export class CanvasService {
     }
     if (!this.live(runId, signal)) return;
     if (best) return this.present(runId, best.id, signal);
-    return this.finish(runId, "failed", "修正の上限（初回＋2 回）に達した");
+    const last = this.o.store.runs[runId];
+    return (last.modelCalls ?? 0) >= (last.modelCallLimit ?? Infinity)
+      ? this.finish(runId, "failed", "制作の推論予算を使い切りました", "model-budget")
+      : this.finish(runId, "failed", "修正の上限（初回＋2 回）に達した", "attempt-limit");
   }
 
   private present(runId: string, candidateId: string, signal: AbortSignal) {
@@ -431,13 +523,14 @@ export class CanvasService {
     run.finishedAt = this.now();
   }
 
-  private finish(runId: string, state: "failed", failure: string) {
+  private finish(runId: string, state: "failed", failure: string, failureCode = "generation-failed") {
     return this.o.store.write((commit) => {
       if (this.closeTask || this.o.store.runs[runId]?.state !== "running") return;
       return commit(["runs"], (s) => {
         const next = s.runs[runId];
         next.state = state;
         next.failure = failure;
+        next.failureCode = failureCode;
         next.finishedAt = this.now();
       });
     });
@@ -488,6 +581,7 @@ export class CanvasService {
       const run = this.o.store.runs[c.runId];
       if (!run || run.state !== "presented" || run.presentedCandidateId !== c.id)
         throw new ServiceError(409, "この候補は採用できない状態", { code: "run-" + (run?.state ?? "missing") });
+      if (!this.canUseCandidate(owner, candidateId)) throw new ServiceError(409, "この候補の採用元は無効です", { code: "candidate-unavailable" });
       const v = c.verificationId ? this.o.store.verifications[c.verificationId] : null;
       if (!v || !v.requiredPassed) throw new ServiceError(409, "必須の検証に合格していない", { code: "unverified" });
       if (v.digest !== c.digest || recomputed !== c.digest) throw new ServiceError(409, "検証した digest と一致しない", { code: "digest-mismatch" });
@@ -579,7 +673,7 @@ export class CanvasService {
   listArtworks(owner: string) {
     return Object.values(this.o.store.artworks)
       .filter((a) => this.sees(a.owner, owner))
-      .sort((x, y) => y.updatedAt - x.updatedAt)
+      .sort((x, y) => y.updatedAt - x.updatedAt || x.id.localeCompare(y.id))
       .map((a) => ({ id: a.id, title: a.title, currentRevision: a.currentRevision, updatedAt: a.updatedAt }));
   }
 
@@ -596,6 +690,7 @@ export class CanvasService {
     if (src.candidateId) {
       const c = this.o.store.candidates[src.candidateId];
       if (!c || !this.sees(c.owner, owner)) throw new ServiceError(404, "候補が見つからない");
+      if (!this.canUseCandidate(owner, src.candidateId)) throw new ServiceError(409, "この候補は利用できません", { code: "candidate-unavailable" });
       const v = c.verificationId ? this.o.store.verifications[c.verificationId] : null;
       // 契約の検査と起動を通った候補だけをプレビューできる
       if (!v || !v.checks.some((k) => k.level === "loaded" && k.pass)) throw new ServiceError(409, "起動を確認していない候補", { code: "not-loaded" });

@@ -59,6 +59,23 @@ export interface Turn {
   text: string;
 }
 
+/** ホストが提示・受付した編集元。実行時に最新版へ置き換えない。 */
+export interface ArtworkBase {
+  revision: number;
+  digest: string;
+}
+
+export interface StartRunRequest {
+  message: string;
+  artworkId?: string | null;
+  conversation?: Turn[];
+  expectedBase?: ArtworkBase;
+  /** ホスト発行の受付キー。本文のハッシュとともにrun自体へ保存する。 */
+  requestKey?: string;
+  modelCallLimit?: number;
+  authority?: { kind: "direct" } | { kind: "external"; ref: string };
+}
+
 export interface Run {
   id: string;
   owner: string;
@@ -75,8 +92,15 @@ export interface Run {
   candidateIds: string[];
   presentedCandidateId: string | null;
   failure: string | null;
+  failureCode?: string;
   createdAt: number;
   finishedAt: number | null;
+  requestKey?: string;
+  requestDigest?: string;
+  modelCallLimit?: number;
+  modelCalls?: number;
+  modelCallIds?: string[];
+  authority?: StartRunRequest["authority"];
 }
 
 export interface Candidate {

@@ -249,6 +249,7 @@ describe("失敗・取消・期限・撤回", () => {
     const dir = mkdtempSync(join(tmpdir(), "canvas-run-io-"));
     const blocked = join(dir, "store.json.tmp");
     const generated = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
     let first = true;
     const svc = new CanvasService({
       store: new Store(dir),
@@ -260,6 +261,7 @@ describe("失敗・取消・期限・撤回", () => {
         async generate(_input, signal) {
           if (first) {
             first = false;
+            entered.resolve();
             if (stage === "deadline")
               signal.addEventListener("abort", () => generated.resolve(), { once: true });
             await generated.promise;
@@ -272,6 +274,7 @@ describe("失敗・取消・期限・撤回", () => {
     try {
       const run = await svc.startRun(A, S1, req);
       const running = svc.inflight.get(run.id);
+      await entered.promise;
       mkdirSync(blocked);
       if (stage === "generation") generated.resolve();
       await expect(running).resolves.toBeUndefined();

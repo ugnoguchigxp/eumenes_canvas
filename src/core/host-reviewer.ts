@@ -41,8 +41,8 @@ export class HostReviewer implements ReviewerPort {
     this.suite = lab.suite;
   }
 
-  async review(input: ReviewInput, signal: AbortSignal): Promise<ReviewOutcome> {
-    if (input.mode === "replay") return this.replay(input, signal);
+  async review(input: ReviewInput, signal: AbortSignal, beforeInference?: (id: string) => Promise<void>): Promise<ReviewOutcome> {
+    if (input.mode === "replay") return this.replay(input, signal, beforeInference);
     const t0 = performance.now();
     const report = await this.lab.probe(input.body, input.data, input.spec, signal);
     const out: ReviewOutcome = { suite: this.suite, environment: report.environment, checks: probeChecks(report), findings: probeFindings(report), verdict: null, evaluatorCalls: 0, ms: 0, error: null };
@@ -57,6 +57,9 @@ export class HostReviewer implements ReviewerPort {
     let results: ScriptResult[] = [];
     if (input.mode === "full") {
       try {
+        signal.throwIfAborted();
+        await beforeInference?.("plan");
+        signal.throwIfAborted();
         out.evaluatorCalls++;
         const raw = await this.evaluator.plan({ request: input.request, conversation: input.conversation, hasBase: !!input.base, spec, probeText: pText }, signal);
         const plan = normalizePlan(raw, spec);
@@ -67,11 +70,11 @@ export class HostReviewer implements ReviewerPort {
         results = [];
       }
     }
-    await this.judge(input, spec, out, pText, results, probeEvidenceIds(report), signal);
+    await this.judge(input, spec, out, pText, results, probeEvidenceIds(report), signal, undefined, beforeInference);
     return done();
   }
 
-  private async replay(input: ReviewInput, signal: AbortSignal): Promise<ReviewOutcome> {
+  private async replay(input: ReviewInput, signal: AbortSignal, beforeInference?: (id: string) => Promise<void>): Promise<ReviewOutcome> {
     const t0 = performance.now();
     const replay = input.replay;
     if (!replay?.plan.scripts.length) return failedOutcome(this.suite, "測定できる操作手順がない", 0);
@@ -87,15 +90,18 @@ export class HostReviewer implements ReviewerPort {
     const measured = results.some((r) => r.measures.length || r.errors.length);
     if (!measured) out.error ??= "操作を測定できなかった";
     if (input.spec && !replay.observeOnly && replay.phase === "initial" && measured) {
-      await this.judge(input, input.spec, out, "操作手順の測定を参照してください。purpose は制作時の予測です。", results, [], signal, 0);
+      await this.judge(input, input.spec, out, "操作手順の測定を参照してください。purpose は制作時の予測です。", results, [], signal, 0, beforeInference);
     }
     out.ms = Math.round(performance.now() - t0);
     return out;
   }
 
-  private async judge(input: ReviewInput, spec: MakerSpec, out: ReviewOutcome, pText: string, results: ScriptResult[], observed: string[], signal: AbortSignal, maxRetries?: number) {
+  private async judge(input: ReviewInput, spec: MakerSpec, out: ReviewOutcome, pText: string, results: ScriptResult[], observed: string[], signal: AbortSignal, maxRetries?: number, beforeInference?: (id: string) => Promise<void>) {
     if (!this.evaluator) return;
     try {
+      signal.throwIfAborted();
+      await beforeInference?.("judge");
+      signal.throwIfAborted();
       out.evaluatorCalls++;
       const evidenceIds = [...observed, ...scriptEvidenceIds(results)];
       let diffText: string | null = null;

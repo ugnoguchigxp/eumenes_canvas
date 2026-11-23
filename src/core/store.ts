@@ -98,6 +98,19 @@ export class Store {
     return this.writes;
   }
 
+  /** 保持方針を決めるための読取値。本文や作品名は返さず、削除もしない。 */
+  metrics() {
+    return {
+      artworks: Object.keys(this.s.artworks).length,
+      revisions: Object.values(this.s.revisions).reduce((sum, rows) => sum + rows.length, 0),
+      runs: Object.keys(this.s.runs).length,
+      candidates: Object.keys(this.s.candidates).length,
+      verifications: Object.keys(this.s.verifications).length,
+      receipts: Object.keys(this.s.receipts).length,
+      bytes: Buffer.byteLength(JSON.stringify(this.s)),
+    };
+  }
+
   /** 更新対象だけを複製し、ファイルの置換に成功してから公開する。 */
   private async commit<K extends Collection, T>(collections: readonly K[], fn: (s: Pick<State, K>) => T): Promise<T> {
     const next = { ...this.s };

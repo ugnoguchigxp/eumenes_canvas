@@ -38,8 +38,10 @@ class FakeReviewer implements ReviewerPort {
   inputs: ReviewInput[] = [];
   closed = false;
   constructor(private seq: (ReviewFinding[] | "throw")[]) {}
-  async review(input: ReviewInput): Promise<ReviewOutcome> {
+  async review(input: ReviewInput, _signal: AbortSignal, beforeInference?: (id: string) => Promise<void>): Promise<ReviewOutcome> {
     this.inputs.push(input);
+    await beforeInference?.("plan");
+    await beforeInference?.("judge");
     const f = this.seq[Math.min(this.inputs.length - 1, this.seq.length - 1)];
     if (f === "throw") throw new Error("reviewer crashed");
     const ok = f.length === 0;
@@ -171,7 +173,7 @@ describe("制作のループと検証", () => {
     const r = await t.run();
     expect(t.reviewer.inputs.length).toBe(1);
     expect(r.candidates[1].review).toBeNull();
-    expect(r.presentedCandidateId).toBe(r.candidates[1].id);
+    expect(r.presentedCandidateId).toBe(r.candidates[0].id);
   });
 
   test("期限が近い", async () => {

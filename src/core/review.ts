@@ -44,7 +44,8 @@ export interface ReviewOutcome {
 }
 export interface ReviewerPort {
   readonly suite: string;
-  review(input: ReviewInput, signal: AbortSignal): Promise<ReviewOutcome>;
+  /** 推論を呼ぶ実装は各呼出しの直前にbeforeInferenceをawaitする。観測だけなら呼ばない。 */
+  review(input: ReviewInput, signal: AbortSignal, beforeInference?: (id: string) => Promise<void>): Promise<ReviewOutcome>;
   close(): Promise<void>;
 }
 

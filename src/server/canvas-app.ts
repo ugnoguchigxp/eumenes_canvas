@@ -29,13 +29,15 @@ function revisionNumber(value: unknown, name: string, min: number): number {
 }
 
 function conversationOf(value: unknown): Turn[] {
-  if (!Array.isArray(value)) return [];
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new HttpError(400, "conversation は配列");
   const turns: Turn[] = [];
   for (const item of value) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object") throw new HttpError(400, "conversation の形式");
     const { role, text } = item as Record<string, unknown>;
     if ((role === "user" || role === "assistant") && typeof text === "string")
-      turns.push({ role, text: text.slice(0, 4000) });
+      turns.push({ role, text });
+    else throw new HttpError(400, "conversation の形式");
   }
   return turns;
 }
@@ -78,10 +80,13 @@ export function startCanvasApp(o: CanvasAppOptions) {
           const session = req.headers.get("x-canvas-session") ?? "";
           if (!SESSION_RE.test(session)) throw new HttpError(400, "x-canvas-session がない");
           const b = await readJsonObject(req);
+          const expected = b.expectedBase as Record<string, unknown> | undefined;
           return json(await svc.startRun(owner, session, {
             message: requiredString(b.message, "message"),
             artworkId: b.artworkId == null ? null : requiredString(b.artworkId, "artworkId"),
             conversation: conversationOf(b.conversation),
+            requestKey: b.requestKey === undefined ? undefined : requiredString(b.requestKey, "requestKey"),
+            expectedBase: expected === undefined ? undefined : { revision: revisionNumber(expected?.revision, "expectedBase.revision", 1), digest: requiredString(expected?.digest, "expectedBase.digest") },
           }), 201);
         }
         if (parts[1] === "runs" && parts.length === 3 && m === "GET") return json(svc.getRun(owner, parts[2]));
