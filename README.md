@@ -1,5 +1,9 @@
 # eumenes_canvas
 
+> **開発停止中（サスペンド）**
+>
+> Eumenes 本体での Canvas アプリの提供は終了しました。
+
 会話で Canvas 2D の小さなアプリを作り、その場で操作・修正・保存する独立サブプロジェクト。設計は [design.md](design.md)、実装計画は [plan.md](plan.md)、段階ごとの結果は `docs/` にある。
 
 ## 必要なもの
